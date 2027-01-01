@@ -121,13 +121,15 @@ python Eval-gpt-4.1-Imagine.py \
 
 ```shell
 [Per-Type Average Scores]
-  Attribute shift: 8.821
-  Hybridization: 9.339
-  Spatiotemporal: 8.377
-  TWO_OBJECT: 7.813
+  Attribute shift: 8.821 (n=90)
+  Hybridization: 9.339 (n=60)
+  Spatiotemporal: 8.377 (n=60)
+  Multi-Object: 7.813 (n=60)
 
 [Overall Weighted Score]: 8.613
 ```
+
+> **Note:** The public `Imagine.jsonl` uses `Multi-Object` for the fourth category (60 prompts, weight 2, matching the 3:2:2:2 weighting in Table 4 of the paper). `Eval-gpt-4.1-Imagine.py` maps both `Multi-Object` and the legacy alias `TWO_OBJECT` to `Multi-Object`, supports decimal scores, and reports evaluation coverage (`ok`, `missing_image`, `parse_error`, `api_error`).
 
 ---
 

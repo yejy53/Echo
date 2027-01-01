@@ -38,23 +38,76 @@ def get_config(args):
     }
 
 def extract_scores(evaluation_text: str) -> Dict[str, float]:
-    pattern = r"(Fantasy Fulfillment|Identity Preservation|Aesthetic Quality)\s*[:：]?\s*(\d{1,2})"
+    pattern = r"(Fantasy Fulfillment|Identity Preservation|Aesthetic Quality)\s*[:：]?\s*(\d{1,2}(?:\.\d+)?)"
     scores = {
-        "Fantasy Fulfillment": -1,
-        "Identity Preservation": -1,
-        "Aesthetic Quality": -1
+        "Fantasy Fulfillment": -1.0,
+        "Identity Preservation": -1.0,
+        "Aesthetic Quality": -1.0
     }
-    for match in re.findall(pattern, evaluation_text):
+    for match in re.findall(pattern, evaluation_text or ""):
         field, value = match
         field = field.strip()
         try:
             val = float(value)
-            val = max(0, min(val, 10))
+            val = max(0.0, min(val, 10.0))
             if field in scores:
                 scores[field] = val
         except ValueError:
             continue
     return scores
+
+
+def has_complete_scores(scores: Dict[str, float]) -> bool:
+    return all(scores[k] >= 0 for k in ("Fantasy Fulfillment", "Identity Preservation", "Aesthetic Quality"))
+
+
+TYPE_MAP = {
+    "COLOR": "Attribute shift",
+    "SHAPE": "Attribute shift",
+    "SIZE": "Attribute shift",
+    "MATERIAL": "Hybridization",
+    "COMBINATION": "Hybridization",
+    "TIME": "Spatiotemporal",
+    "ENVIRONMENT": "Spatiotemporal",
+    "Multi-Object": "Multi-Object",
+    "TWO_OBJECT": "Multi-Object",
+}
+
+TYPE_WEIGHTS = {
+    "Attribute shift": 3,
+    "Hybridization": 2,
+    "Spatiotemporal": 2,
+    "Multi-Object": 2,
+}
+
+
+def canonicalize_type(raw_type: str) -> str:
+    return TYPE_MAP.get(raw_type, raw_type)
+
+
+def compute_weighted_summary(type_scores: Dict[str, Dict[str, List[float]]]) -> Dict[str, Any]:
+    per_type_avg = {}
+    overall_score = 0.0
+    total_weight = 0
+    missing_types = []
+    for tname, w in TYPE_WEIGHTS.items():
+        vals = type_scores.get(tname, {}).get("Weighted Score", [])
+        if vals:
+            avg = sum(vals) / len(vals)
+            per_type_avg[tname] = round(avg, 3)
+            overall_score += avg * w
+            total_weight += w
+        else:
+            per_type_avg[tname] = None
+            missing_types.append(tname)
+    overall = round(overall_score / total_weight, 3) if total_weight > 0 else None
+    return {
+        "per_type_average": per_type_avg,
+        "overall_weighted_score": overall,
+        "total_weight": total_weight,
+        "expected_weight": sum(TYPE_WEIGHTS.values()),
+        "missing_types": missing_types,
+    }
 
 def encode_image(image_path: str) -> str:
     with Image.open(image_path) as img:
@@ -180,6 +233,8 @@ Please evaluate this image:
 
 
 def evaluate_image(prompt_data: Dict, image_path: str, config: Dict, max_retries: int = 3) -> Dict[str, Any]:
+    last_content = ""
+    last_status = "api_error"
     for attempt in range(max_retries):
         try:
             image_b64 = encode_image(image_path)
@@ -190,20 +245,31 @@ def evaluate_image(prompt_data: Dict, image_path: str, config: Dict, max_retries
                 temperature=0.0,
                 max_tokens=1024,
             )
-            content = response.choices[0].message.content.strip()
+            content = (response.choices[0].message.content or "").strip()
+            last_content = content
             scores = extract_scores(content)
+            if not has_complete_scores(scores):
+                last_status = "parse_error"
+                print(f"[Attempt {attempt+1}] Incomplete score parse for image {image_path}: {scores}")
+                time.sleep(1)
+                continue
             min_fi = min(scores["Fantasy Fulfillment"], scores["Identity Preservation"])
             weighted_score = min_fi * 0.8 + scores["Aesthetic Quality"] * 0.2
             return {
+                "status": "ok",
                 "evaluation": content,
+                "scores": scores,
                 "Weighted Score": round(weighted_score, 3)
             }
         except Exception as e:
+            last_status = "api_error"
             print(f"[Attempt {attempt+1}] Evaluation failed for image {image_path}: {e}")
             time.sleep(2)
     return {
-        "evaluation": f"Evaluation failed after {max_retries} attempts.",
-        "Weighted Score": 0
+        "status": last_status,
+        "evaluation": last_content or f"Evaluation failed after {max_retries} attempts.",
+        "scores": None,
+        "Weighted Score": None
     }
 
 def save_results(data: List[Dict], filename: str, config: Dict):
@@ -250,28 +316,22 @@ def main():
             missing_ids.append(pid)  # 没找到就记录下来
 
 
-    type_map = {
-        "COLOR": "Attribute shift",
-        "SHAPE": "Attribute shift",
-        "SIZE": "Attribute shift",
-        "MATERIAL": "Hybridization",
-        "COMBINATION": "Hybridization",
-        "TIME": "Spatiotemporal",
-        "ENVIRONMENT": "Spatiotemporal",
-        "Multi-Object": "Multi-Object"
-    }
+    status_counts = defaultdict(int)
+    status_counts["missing_image"] = len(missing_ids)
 
     for pid, pdata in tqdm(prompts.items(), desc="Evaluating", ncols=100):
         if pid not in img_map:
             continue
         result = evaluate_image(pdata, img_map[pid], config)
-        merged_type = type_map.get(pdata["type"], pdata["type"])
+        merged_type = canonicalize_type(pdata["type"])
+        status_counts[result["status"]] += 1
 
         full_results.append({
             "id": pid,
             "instruction": pdata["instruction"],
             "note": pdata["note"],
             "type": merged_type,
+            "status": result["status"],
             "image_path": img_map[pid],
             "evaluation": result["evaluation"]
         })
@@ -279,11 +339,13 @@ def main():
         score_results.append({
             "id": pid,
             "type": merged_type,
+            "status": result["status"],
             "Weighted Score": result["Weighted Score"],
             "evaluation_text": result["evaluation"]
         })
 
-        type_scores[merged_type]["Weighted Score"].append(result["Weighted Score"])
+        if result["status"] == "ok" and result["Weighted Score"] is not None:
+            type_scores[merged_type]["Weighted Score"].append(result["Weighted Score"])
 
     save_results(full_results, config["result_files"]["full"], config)
     save_results(score_results, config["result_files"]["scores"], config)
@@ -292,31 +354,36 @@ def main():
         print("\n[Missing Images]")
         print(", ".join(map(str, missing_ids)))
 
+    print("\n[Evaluation Coverage]")
+    print(
+        f"  expected={len(prompts)} | ok={status_counts['ok']} | "
+        f"missing_image={status_counts['missing_image']} | "
+        f"parse_error={status_counts['parse_error']} | "
+        f"api_error={status_counts['api_error']}"
+    )
+
+    summary = compute_weighted_summary(type_scores)
+
     print("\n[Per-Type Average Scores]")
-    for task_type, score_dict in type_scores.items():
-        if score_dict["Weighted Score"]:
-            avg = round(sum(score_dict["Weighted Score"]) / len(score_dict["Weighted Score"]), 3)
-            print(f"  {task_type}: {avg}")
+    for task_type in TYPE_WEIGHTS:
+        vals = type_scores[task_type]["Weighted Score"]
+        avg = summary["per_type_average"][task_type]
+        if avg is not None:
+            print(f"  {task_type}: {avg} (n={len(vals)})")
         else:
-            print(f"  {task_type}: (no data)")
+            print(f"  {task_type}: (no valid data)")
 
-    weights = {
-        "Attribute shift": 3,
-        "Hybridization": 2,
-        "Spatiotemporal": 2,
-        "TWO_OBJECT": 2
-    }
-    overall_score = 0
-    total_weight = 0
-    for tname, w in weights.items():
-        if type_scores[tname]["Weighted Score"]:
-            avg = sum(type_scores[tname]["Weighted Score"]) / len(type_scores[tname]["Weighted Score"])
-            overall_score += avg * w
-            total_weight += w
-    if total_weight > 0:
-        overall_score /= total_weight
+    for task_type, score_dict in type_scores.items():
+        if task_type not in TYPE_WEIGHTS:
+            print(f"  [Warning] Unweighted type encountered: {task_type} (n={len(score_dict['Weighted Score'])})")
 
-    print(f"\n[Overall Weighted Score]: {round(overall_score, 3)}")
+    if summary["missing_types"]:
+        print(
+            f"\n[Warning] Incomplete weighted total: missing categories {summary['missing_types']} "
+            f"(used weight {summary['total_weight']}/{summary['expected_weight']})."
+        )
+
+    print(f"\n[Overall Weighted Score]: {summary['overall_weighted_score']}")
 
 if __name__ == "__main__":
     main()
